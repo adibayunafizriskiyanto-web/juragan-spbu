@@ -1,0 +1,6 @@
+{
+  "name": "Juragan SPBU",
+  "description": "Game simulasi 3D mengelola SPBU di Indonesia dari SPBU Mini hingga SPBU Premium bintang 5 dengan sistem stok BBM, truk tangki, ekonomi harian, NPC, dan kamera First Person serta Third Person.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

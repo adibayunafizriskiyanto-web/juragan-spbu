@@ -1,0 +1,321 @@
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Aset Kendaraan 3D Juragan Bensin</title>
+<style>
+html,body{margin:0;height:100%;overflow:hidden;background:#0c1320;font-family:system-ui,sans-serif;color:#fff}
+canvas{display:block;touch-action:none}
+#top{position:fixed;left:10px;top:calc(8px + env(safe-area-inset-top));right:10px;display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+#nama{font-weight:700;margin-right:auto;text-shadow:0 1px 4px #000}
+button{background:#182338dd;color:#fff;border:1px solid #ffffff33;border-radius:18px;padding:8px 12px;font-size:13px;white-space:nowrap}
+button.on{background:#e8a11c;color:#111;border-color:#e8a11c}
+#list{position:fixed;left:0;right:0;bottom:0;display:flex;gap:6px;overflow-x:auto;padding:10px 10px calc(10px + env(safe-area-inset-bottom))}
+#load{position:fixed;inset:0;display:grid;place-items:center;background:#0c1320;text-align:center;padding:20px}
+</style>
+</head>
+<body>
+<div id="load">Memuat aset kendaraan…</div>
+<div id="top"><span id="nama">Semua kendaraan</span><button id="mode">☀️ Siang</button><button id="spin">Putar</button><button id="glb">Unduh GLB</button></div>
+<div id="list"></div>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"}}</script>
+<script type="module">
+import * as THREE from 'three';
+import {OrbitControls} from 'three/addons/controls/OrbitControls.js';
+import {RoundedBoxGeometry} from 'three/addons/geometries/RoundedBoxGeometry.js';
+import {Reflector} from 'three/addons/objects/Reflector.js';
+import {RoomEnvironment} from 'three/addons/environments/RoomEnvironment.js';
+import {EffectComposer} from 'three/addons/postprocessing/EffectComposer.js';
+import {RenderPass} from 'three/addons/postprocessing/RenderPass.js';
+import {GTAOPass} from 'three/addons/postprocessing/GTAOPass.js';
+import {UnrealBloomPass} from 'three/addons/postprocessing/UnrealBloomPass.js';
+import {OutputPass} from 'three/addons/postprocessing/OutputPass.js';
+import {GLTFExporter} from 'three/addons/exporters/GLTFExporter.js';
+
+/* ---------- renderer: ACES + directional shadow ---------- */
+const renderer=new THREE.WebGLRenderer({antialias:true,powerPreference:'high-performance'});
+const PR=Math.min(devicePixelRatio,1.5);
+renderer.setPixelRatio(PR);renderer.setSize(innerWidth,innerHeight);
+renderer.shadowMap.enabled=true;renderer.shadowMap.type=THREE.PCFSoftShadowMap;
+renderer.toneMapping=THREE.ACESFilmicToneMapping;
+document.body.appendChild(renderer.domElement);
+const scene=new THREE.Scene();
+scene.fog=new THREE.FogExp2(0x0c1320,0.008); // distance fog
+scene.background=new THREE.Color(0x0c1320);
+scene.environment=new THREE.PMREMGenerator(renderer).fromScene(new RoomEnvironment(),0.04).texture;
+const camera=new THREE.PerspectiveCamera(40,innerWidth/innerHeight,0.3,400);
+const controls=new OrbitControls(camera,renderer.domElement);
+controls.enableDamping=true;controls.maxPolarAngle=Math.PI*0.48;controls.minDistance=2;controls.maxDistance=140;
+const hemi=new THREE.HemisphereLight(0xbfd6ff,0x3a3128,0.4);scene.add(hemi);
+const sun=new THREE.DirectionalLight(0xfff0d8,2);
+sun.position.set(18,28,14);sun.castShadow=true;sun.shadow.mapSize.set(2048,2048);
+Object.assign(sun.shadow.camera,{left:-32,right:32,top:32,bottom:-32,near:1,far:90});
+sun.shadow.bias=-0.0004;sun.shadow.normalBias=0.03;scene.add(sun);
+
+/* ---------- procedural noise + PBR texture (color, roughness, bump) ---------- */
+function hash(x,y){const s=Math.sin(x*127.1+y*311.7)*43758.5453;return s-Math.floor(s)}
+function vnoise(x,y,p){const xi=Math.floor(x),yi=Math.floor(y),f=x-xi,g=y-yi,u=f*f*(3-2*f),v=g*g*(3-2*g);
+ const h=(a,b)=>hash((a%p+p)%p,(b%p+p)%p);
+ return THREE.MathUtils.lerp(THREE.MathUtils.lerp(h(xi,yi),h(xi+1,yi),u),THREE.MathUtils.lerp(h(xi,yi+1),h(xi+1,yi+1),u),v)}
+function fbm(u,v,f){let a=0,w=.5;for(let o=0;o<4;o++){const k=f<<o;a+=w*vnoise(u*k,v*k,k);w*=.5}return a}
+function noiseTex(freq,lo,hi,repeat=1){const n=256,c=document.createElement('canvas');c.width=c.height=n;
+ const g=c.getContext('2d'),d=g.createImageData(n,n);
+ for(let y=0;y<n;y++)for(let x=0;x<n;x++){const i=(y*n+x)*4,t=lo+(hi-lo)*fbm(x/n,y/n,freq);
+  d.data[i]=d.data[i+1]=d.data[i+2]=t;d.data[i+3]=255}
+ g.putImageData(d,0,0);const t=new THREE.CanvasTexture(c);t.wrapS=t.wrapT=THREE.RepeatWrapping;t.repeat.set(repeat,repeat);return t}
+const flake=noiseTex(32,170,255,2),grain=noiseTex(24,60,255,3),rough=noiseTex(6,150,255,1);
+const asphalt=noiseTex(32,90,230,24),asphaltR=noiseTex(5,40,255,8);
+
+/* ---------- fresnel rim + subsurface scattering (shader patch) ---------- */
+const uSun=new THREE.Vector3(),uRim={value:new THREE.Color()};
+function patch(m,{rim=0.3,sss=0}={}){
+ m.onBeforeCompile=s=>{s.uniforms.uRim=uRim;s.uniforms.uSun={value:uSun};
+  s.fragmentShader='uniform vec3 uRim;uniform vec3 uSun;\n'+s.fragmentShader.replace('#include <emissivemap_fragment>',
+  `#include <emissivemap_fragment>
+   vec3 V=normalize(vViewPosition);
+   float fr=pow(1.0-clamp(abs(dot(normal,V)),0.0,1.0),3.0);
+   totalEmissiveRadiance+=uRim*fr*${rim.toFixed(2)};
+   vec3 L=normalize((viewMatrix*vec4(uSun,0.0)).xyz);
+   float back=pow(clamp(dot(V,-normalize(L+normal*0.4)),0.0,1.0),3.0)+0.25*clamp(dot(-normal,L)*0.5+0.5,0.0,1.0);
+   totalEmissiveRadiance+=diffuseColor.rgb*back*${sss.toFixed(2)};`)};
+ m.customProgramCacheKey=()=>rim+'_'+sss;return m}
+const cache={};
+function paint(hex){return cache['p'+hex]??=patch(new THREE.MeshPhysicalMaterial({color:hex,metalness:.35,roughness:.36,roughnessMap:rough,bumpMap:flake,bumpScale:.15,clearcoat:1,clearcoatRoughness:.06}),{rim:.45})}
+function tarp(hex){return cache['t'+hex]??=patch(new THREE.MeshStandardMaterial({color:hex,roughness:.75,roughnessMap:rough,bumpMap:grain,bumpScale:1.2}),{rim:.2,sss:.22})}
+const glass=patch(new THREE.MeshPhysicalMaterial({color:0x0a121c,metalness:.6,roughness:.04,clearcoat:1}),{rim:.6});
+const rubber=new THREE.MeshStandardMaterial({color:0x151517,roughness:.95,roughnessMap:rough,bumpMap:grain,bumpScale:2});
+const plastic=new THREE.MeshStandardMaterial({color:0x121316,roughness:.55,bumpMap:grain,bumpScale:.6});
+const chrome=new THREE.MeshStandardMaterial({color:0xd9dde2,metalness:1,roughness:.18,roughnessMap:rough});
+const glow=(c,i)=>new THREE.MeshStandardMaterial({color:c,emissive:c,emissiveIntensity:i,roughness:.3}); // emissive bloom
+const lampF=glow(0xfff3d6,3),lampR=glow(0xff1c12,2.2),amber=glow(0xff9a12,1.6);
+
+/* ---------- volumetric light ---------- */
+const uTime={value:0},volumes=[];
+const volMat=new THREE.ShaderMaterial({transparent:true,depthWrite:false,blending:THREE.AdditiveBlending,side:THREE.DoubleSide,
+ uniforms:{uTime},
+ vertexShader:`varying vec2 vUv;varying vec3 vN,vV,vW;void main(){vUv=uv;vec4 w=modelMatrix*vec4(position,1.);vW=w.xyz;vec4 mv=viewMatrix*w;vV=-mv.xyz;vN=normalMatrix*normal;gl_Position=projectionMatrix*mv;}`,
+ fragmentShader:`uniform float uTime;varying vec2 vUv;varying vec3 vN,vV,vW;
+ float h(vec3 p){return fract(sin(dot(p,vec3(127.1,311.7,74.7)))*43758.5453);}
+ float n(vec3 p){vec3 i=floor(p),f=fract(p);f=f*f*(3.-2.*f);return mix(mix(mix(h(i),h(i+vec3(1,0,0)),f.x),mix(h(i+vec3(0,1,0)),h(i+vec3(1,1,0)),f.x),f.y),mix(mix(h(i+vec3(0,0,1)),h(i+vec3(1,0,1)),f.x),mix(h(i+vec3(0,1,1)),h(i+vec3(1,1,1)),f.x),f.y),f.z);}
+ void main(){float edge=pow(abs(dot(normalize(vN),normalize(vV))),2.);
+ float a=edge*pow(vUv.y,2.)*(.6+.8*n(vW*2.+vec3(uTime*.4)))*.16;
+ gl_FragColor=vec4(1.,.9,.68,a);}`});
+function beam(len,r){const g=new THREE.ConeGeometry(r,len,24,1,true);g.translate(0,-len/2,0);const m=new THREE.Mesh(g,volMat);m.userData.fx=true;volumes.push(m);return m}
+
+/* ---------- geometry helpers (depan = +X, satuan meter) ---------- */
+function add(g,geo,mat,x=0,y=0,z=0){const m=new THREE.Mesh(geo,mat);m.position.set(x,y,z);m.castShadow=m.receiveShadow=true;g.add(m);return m}
+const box=(g,w,h,d,mat,x,y,z,r=.04)=>add(g,new RoundedBoxGeometry(w,h,d,2,Math.min(r,w/2.01,h/2.01,d/2.01)),mat,x,y,z);
+function extrude(g,shape,width,mat,bevel=.07){const geo=new THREE.ExtrudeGeometry(shape,{depth:width-bevel*2,bevelThickness:bevel,bevelSize:bevel,bevelOffset:-bevel,bevelSegments:3,curveSegments:16});
+ geo.translate(0,0,-(width-bevel*2)/2);return add(g,geo,mat)}
+const poly=pts=>new THREE.Shape(pts.map(p=>new THREE.Vector2(...p)));
+function tube(g,a,b,r,mat){const A=new THREE.Vector3(...a),B=new THREE.Vector3(...b),d=B.clone().sub(A);
+ const m=add(g,new THREE.CylinderGeometry(r,r,d.length(),10),mat);m.position.copy(A).addScaledVector(d,.5);
+ m.quaternion.setFromUnitVectors(new THREE.Vector3(0,1,0),d.normalize());return m}
+
+/* ---------- procedural instancing: roda ---------- */
+const O=new THREE.Object3D();
+function instanced(g,geo,mat,list){const im=new THREE.InstancedMesh(geo,mat,list.length);
+ list.forEach((t,i)=>{O.position.set(...t.p);O.rotation.set(...(t.r||[0,0,0]));O.scale.set(...(t.s||[1,1,1]));O.updateMatrix();im.setMatrixAt(i,O.matrix);if(t.c!=null)im.setColorAt(i,new THREE.Color(t.c))});
+ im.castShadow=im.receiveShadow=true;g.add(im);return im}
+function wheels(g,pos,r,w,spokes=6){
+ const tire=new THREE.LatheGeometry([[r*.62,-w/2],[r*.9,-w/2],[r,-w*.32],[r,w*.32],[r*.9,w/2],[r*.62,w/2]].map(p=>new THREE.Vector2(...p)),32);tire.rotateX(Math.PI/2);
+ instanced(g,tire,rubber,pos.map(p=>({p})));
+ const hub=new THREE.CylinderGeometry(r*.2,r*.2,w*.9,16);hub.rotateX(Math.PI/2);instanced(g,hub,chrome,pos.map(p=>({p})));
+ instanced(g,new THREE.TorusGeometry(r*.61,r*.045,8,32),chrome,pos.flatMap(p=>[-1,1].map(s=>({p:[p[0],p[1],p[2]+s*w*.42]}))));
+ const sp=new THREE.BoxGeometry(r*.11,r*.56,w*.08);sp.translate(0,r*.34,0);
+ instanced(g,sp,chrome,pos.flatMap(p=>[-1,1].flatMap(s=>Array.from({length:spokes},(_,i)=>({p:[p[0],p[1],p[2]+s*w*.38],r:[0,0,i/spokes*Math.PI*2]})))))}
+function headBeams(g,x,y,zs,len=4.5){for(const z of zs){const b=beam(len,.8);b.position.set(x,y,z);b.rotation.z=Math.PI/2-.07;g.add(b)}}
+
+/* ---------- mobil ---------- */
+function car(o){const g=new THREE.Group(),{L,W,r,wb,hood,belt,roof,color}=o,h=L/2,y0=r*.75,body=paint(color),ax=wb/2,ar=r*1.17;
+ const s=new THREE.Shape();s.moveTo(-h,y0);
+ for(const x of [-ax,ax]){const dx=Math.sqrt(ar*ar-(r-y0)**2),a=Math.asin((y0-r)/ar);s.lineTo(x-dx,y0);s.absarc(x,r,ar,Math.PI-a,a,true)}
+ s.lineTo(h-.08,y0);s.quadraticCurveTo(h,y0+.05,h,y0+.25);s.lineTo(h-.03,hood-.14);s.quadraticCurveTo(h-.08,hood,h-.35,hood+.02);
+ s.lineTo(o.ws,belt);s.lineTo(o.rear,belt);
+ if(o.deck)s.lineTo(-h+.08,o.deck);
+ s.quadraticCurveTo(-h,(o.deck||belt)-.04,-h,(o.deck||belt)-.22);s.closePath();
+ extrude(g,s,W,body,.1);
+ const [rb,rt,ft]=[o.rear+.04,o.rt,o.ft];
+ extrude(g,poly([[rb,belt-.02],[o.ws-.04,belt-.02],[ft,roof-.05],[rt,roof-.05]]),W*.87,glass,.06);
+ extrude(g,poly([[rt-.06,roof-.08],[ft+.05,roof-.08],[ft-.08,roof+.02],[rt+.08,roof+.02]]),W*.89,o.roofColor!=null?paint(o.roofColor):body,.04);
+ for(const sd of [-1,1]){const z=sd*W*.438;
+  tube(g,[o.ws-.05,belt,z],[ft,roof-.06,z],.035,body);tube(g,[rb,belt,z],[rt,roof-.06,z],.06,body);
+  const bx=(ft+rt)/2+.1;tube(g,[bx,belt,z],[bx,roof-.06,z],.045,plastic);
+  box(g,.16,.11,.2,body,o.ws-.12,belt+.06,sd*(W/2+.08),.05);
+  for(const x of [bx-.15,bx+.65])box(g,.16,.035,.03,chrome,x,belt-.12,sd*(W/2+.005));
+  box(g,wb-ar*2,.11,.06,plastic,0,y0+.04,sd*(W/2-.02));
+  for(const x of [-ax,ax]){const t=add(g,new THREE.TorusGeometry(ar,.035,8,24,Math.PI),plastic,x,r,sd*(W/2-.02));t.scale.z=1.4}
+  box(g,.09,.11,W*.24,lampF,h-.02,hood-.19,sd*W*.32);
+  box(g,.07,.13,W*.22,lampR,-h+.01,(o.deck||belt)-.18,sd*W*.34);
+  box(g,.07,.06,.1,amber,h-.02,hood-.3,sd*W*.4)}
+ const gw=W*(o.grille||.36),gh=o.grilleH||.2,gy=hood-.22-gh/2+.08;
+ box(g,.06,gh,gw,plastic,h,gy,0);
+ for(let i=0;i<4;i++)box(g,.03,.014,gw*.92,chrome,h+.035,gy-gh/2+gh*(i+.6)/4.2,0,.005);
+ box(g,.1,.16,W*.8,plastic,h-.04,y0+.08,0);box(g,.1,.18,W*.86,plastic,-h+.04,y0+.08,0);
+ box(g,.03,.1,.34,chrome,h+.03,y0+.18,0);box(g,.03,.1,.34,chrome,-h-.015,y0+.28,0);
+ if(o.bed){const bl=o.rear+h-.1,cx=-h+.05+bl/2;box(g,bl,.06,W*.86,plastic,cx,belt+.01,0);
+  for(const sd of [-1,1])box(g,bl,.2,.08,body,cx,belt+.1,sd*(W/2-.08));box(g,.08,.2,W-.1,body,-h+.09,belt+.1,0)}
+ if(o.rails)for(const sd of [-1,1])tube(g,[rt+.2,roof+.09,sd*W*.36],[ft-.2,roof+.09,sd*W*.36],.03,chrome);
+ if(o.spoiler)box(g,.28,.05,W*.75,body,-h+.2,o.deck+.14,0);
+ const tw=W/2-.12;wheels(g,[[ax,r,tw],[ax,r,-tw],[-ax,r,tw],[-ax,r,-tw]],r,.24,o.spokes||6);
+ headBeams(g,h+.05,hood-.19,[W*.32,-W*.32]);return g}
+
+/* ---------- truk ---------- */
+function truck(o){const g=new THREE.Group(),body=paint(o.color),r=.54,W=2.45;
+ const cab=new THREE.Shape(),F=o.semi?4.3:3.9,B=F-2.25;
+ cab.moveTo(B,1.05);cab.lineTo(F-1.32,1.05);cab.absarc(F-.65,r,.68,2.3,.84,true);cab.lineTo(F,1.02);cab.lineTo(F,2.15);cab.lineTo(F-.22,3.2);cab.quadraticCurveTo(F-.4,3.62,F-.9,3.66);cab.lineTo(B,3.66);cab.closePath();
+ extrude(g,cab,W,body,.14);
+ const wind=add(g,new THREE.PlaneGeometry(W*.84,.9),glass,F-.09,2.68,0);wind.rotation.order='YXZ';wind.rotation.y=Math.PI/2;wind.rotation.x=-.207;
+ box(g,.5,.1,W*.97,plastic,F-.16,3.22,0);
+ for(const s of [-1,1]){const z=s*(W/2+.004);
+  extrude(g,poly([[F-1.15,2.2],[F-.22,2.2],[F-.42,3.05],[F-1.15,3.05]]),.04,glass,.01).position.z=z;
+  box(g,.02,1.95,.02,plastic,F-1.22,2.1,z);box(g,.2,.05,.04,plastic,F-1.05,1.95,z);
+  box(g,.1,.72,.26,plastic,F-.06,2.55,s*(W/2+.28));tube(g,[F-.25,2.9,s*W/2],[F-.06,2.9,s*(W/2+.28)],.025,plastic);
+  box(g,.1,.26,.42,lampF,F+.02,1.06,s*.86);box(g,.06,.07,.3,amber,F+.04,.82,s*.86);
+  tube(g,[F-1,3.6,s*.8],[F-1.05,4.2,s*.85],.012,plastic);
+  for(let i=0;i<3;i++)box(g,.08,.05,.1,amber,F-.55,3.69,s*(.3+i*.3))}
+ box(g,.12,.95,W*.66,plastic,F+.01,1.55,0);
+ instanced(g,new THREE.BoxGeometry(.05,.045,W*.62),chrome,Array.from({length:5},(_,i)=>({p:[F+.08,1.18+i*.18,0]})));
+ box(g,.35,.4,W,o.semi?body:plastic,F-.12,.8,0,.1);box(g,.03,.13,.5,chrome,F+.07,.72,0);
+ const rear=o.semi?-7:-4.6,front=B-.22,len=front-rear,cx=(front+rear)/2,floor=1.42,hh=2.3,cargo=o.tarp!=null?tarp(o.tarp):paint(0xe9ebee);
+ box(g,len,hh,W,cargo,cx,floor+hh/2,0,.06);
+ for(const s of [-1,1]){const z=s*(W/2+.012);
+  box(g,len,.09,.03,chrome,cx,floor+.05,z);box(g,len,.08,.03,chrome,cx,floor+hh-.05,z);
+  for(const x of [rear+.04,front-.04])box(g,.08,hh,.04,chrome,x,floor+hh/2,z);
+  if(o.tarp!=null){const n=Math.floor(len/.45);
+   instanced(g,new THREE.BoxGeometry(.05,.34,.035),plastic,Array.from({length:n},(_,i)=>({p:[rear+.25+i*.45,floor+.26,z]})));
+   instanced(g,new THREE.BoxGeometry(.018,hh-.5,.012),cargo,Array.from({length:n},(_,i)=>({p:[rear+.47+i*.45,floor+1.3,z]})))}
+  box(g,.05,.2,.34,lampR,rear-.02,floor-.3,s*.9);
+  box(g,o.semi?2.2:1.7,.07,.04,chrome,o.semi?-1.1:-.2,.75,s*1.12);box(g,o.semi?2.2:1.7,.07,.04,chrome,o.semi?-1.1:-.2,.98,s*1.12);
+  const tank=add(g,new THREE.CylinderGeometry(.34,.34,.9,24),chrome,o.semi?1.1:1.05,.72,s*.9);tank.rotation.z=Math.PI/2}
+ box(g,F-rear-.6,.24,1,plastic,(F+rear)/2-.3,.94,0);box(g,len,.1,W*.96,plastic,cx,floor-.05,0);
+ const xs=o.semi?[F-.65,.1,-4,-5.05,-6.1]:[F-.65,-2.1,-3.3];
+ wheels(g,xs.flatMap(x=>[[x,r,1.02],[x,r,-1.02]]),r,.38,8);
+ for(const x of xs.slice(1))for(const s of [-1,1]){const t=add(g,new THREE.TorusGeometry(.62,.05,8,20,Math.PI),plastic,x,r,s*1.04);t.scale.z=3}
+ headBeams(g,F+.08,1.06,[.86,-.86],7);return g}
+
+/* ---------- motor ---------- */
+function moto(o){const g=new THREE.Group(),body=paint(o.color),sc=o.type==='scooter'||o.type==='cub',r=sc?.27:.31,fx=.67,rx=-.64;
+ wheels(g,[[fx,r,0],[rx,r,0]],r,.11,o.type==='trail'||o.type==='cub'?14:6);
+ for(const s of [-1,1]){tube(g,[fx,r,s*.09],[.4,1,s*.09],.028,chrome);tube(g,[rx,r,s*.09],[-.12,.45,s*.09],.035,plastic);
+  tube(g,[.36,1.08,0],[.32,1.12,s*.34],.018,plastic);tube(g,[.32,1.12,s*.25],[.31,1.12,s*.38],.032,rubber);
+  tube(g,[.34,1.13,s*.2],[.3,1.27,s*.35],.009,chrome);box(g,.04,.07,.11,plastic,.3,1.29,s*.37)}
+ const part=(pts,w,m=body,b=.05)=>extrude(g,poly(pts),w,m,b);
+ box(g,.38,.3,.24,plastic,-.04,.43,0,.09);
+ const ex=add(g,new THREE.CylinderGeometry(.045,.065,.6,16),chrome,-.52,.38,.17);ex.rotation.z=Math.PI/2-.14;
+ if(sc){
+  part([[.2,.3],[.44,.5],[.54,.86],[.44,1.02],[.3,.94],[.3,.55],[.1,.38],[-.2,.38],[-.2,.28]],o.type==='cub'?.24:.34);
+  part([[-.18,.36],[-.22,.73],[-.82,.83],[-.95,.72],[-.62,.5]],.32);
+  box(g,.68,.09,.25,rubber,-.46,.82,0,.045);
+  if(o.type==='cub'){part([[.44,.86],[.3,.45],[.14,.5],[.28,.9]],.3,paint(0xe9e6da));box(g,.3,.04,.22,chrome,-.9,.86,0)}
+ }else{
+  part([[-.18,.68],[-.1,.94],[.14,1.02],[.36,.9],[.3,.66]],.3,body,.09);
+  part([[-.18,.66],[-.18,.76],[-.84,o.type==='trail'?.98:.96],[-.9,.9],[-.45,.64]],.2);
+  part([[-.62,.86],[-.55,.9],[-.14,.8],[.0,.82],[-.02,.74],[-.5,.76]],.2,rubber,.04);
+  tube(g,[.34,.86,0],[-.04,.45,0],.05,plastic);
+  if(o.type==='sport')part([[.62,.78],[.56,.98],[.3,.92],[.0,.72],[-.14,.4],[.22,.28],[.46,.5]],.36,body,.07);
+  if(o.type==='sport')part([[.55,.96],[.42,1.16],[.34,.98]],.2,glass,.03);
+ }
+ if(o.type==='trail'){part([[.4,.66],[.98,.72],[.95,.77],[.4,.76]],.18,body,.02);part([[.42,.8],[.5,1.08],[.37,1.08]],.24,body,.04)}
+ else part([[fx-.3,r+.24],[fx,r+.38],[fx+.29,r+.19],[fx,r+.32]],.15,body,.02);
+ const hy=sc?.99:1;add(g,new THREE.SphereGeometry(.085,16,12),lampF,sc?.5:o.type==='sport'?.57:.44,hy,0).scale.x=.7;
+ if(!sc&&o.type!=='sport')box(g,.1,.2,.2,body,.4,hy,0,.05);
+ box(g,.05,.06,.12,lampR,o.type==='sport'?-.88:-.93,sc?.74:.92,0);
+ headBeams(g,sc?.56:.62,hy,[0],2.8);return g}
+
+/* ---------- katalog ---------- */
+const sedan={L:4.7,W:1.82,r:.34,wb:2.75,hood:.86,belt:1.02,roof:1.45,ws:1,rear:-1.35,rt:-.72,ft:.25,deck:1.04};
+const suv={L:4.6,W:1.9,r:.41,wb:2.75,hood:1.1,belt:1.24,roof:1.86,ws:1.05,rear:-2.22,rt:-2.05,ft:.55,rails:true,grille:.5,grilleH:.3};
+const mpv={L:4.9,W:1.9,r:.37,wb:3,hood:1.02,belt:1.18,roof:1.94,ws:1.6,rear:-2.38,rt:-2.25,ft:.85,grille:.62,grilleH:.45};
+const hatch={L:3.9,W:1.7,r:.31,wb:2.45,hood:.86,belt:1.03,roof:1.52,ws:.95,rear:-1.88,rt:-1.6,ft:.25};
+const items=[
+ ['Truk Boks Merah',truck({color:0xc81f1a}),0],['Trailer Hitam',truck({color:0x0d0e11,tarp:0x1d2026,semi:true}),0],['Trailer Putih',truck({color:0xeef0f2,tarp:0xe4e6e8,semi:true}),0],
+ ['SUV',car({...suv,color:0xf0f1f3,roofColor:0x111214}),1],['SUV Besar',car({...suv,color:0x8f1418,L:4.9,W:1.98}),1],['MPV Mewah',car({...mpv,color:0xeceef0}),1],['MPV Keluarga',car({...mpv,color:0x14161a,L:4.4,W:1.75,r:.33,wb:2.75,hood:.94,belt:1.1,roof:1.7,ws:1.4,rear:-2.13,rt:-2,ft:.7,grille:.45,grilleH:.26}),1],
+ ['Sedan',car({...sedan,color:0x56687c}),1],['Hatchback Merah',car({...hatch,color:0xc4161c}),1],['Hatchback Lime',car({...hatch,color:0xb6c914,roofColor:0x101114}),1],
+ ['City Car',car({...hatch,color:0x222428,L:3.6,W:1.62,wb:2.35,ws:.8,rear:-1.72,rt:-1.55,hood:.9}),1],
+ ['Pikap Kabin Ganda',car({...suv,color:0x545a62,L:5.25,wb:3.2,rear:-.85,rt:-.75,ft:.62,ws:1.25,roof:1.82,rails:false,bed:true}),1],
+ ['Coupe Sport',car({...sedan,color:0xf4f5f6,L:4.35,r:.33,wb:2.55,hood:.78,belt:.93,roof:1.27,ws:.6,rear:-1.45,rt:-.8,ft:-.05,deck:.94,spoiler:true,spokes:10}),1],
+ ['Motor Sport',moto({type:'sport',color:0xc0151b}),2],['Motor Naked',moto({type:'naked',color:0x15161a}),2],['Skutik Merah',moto({type:'scooter',color:0xb9121a}),2],
+ ['Skutik Biru',moto({type:'scooter',color:0x1c2b4a}),2],['Motor Trail',moto({type:'trail',color:0xd21f1f}),2],['Motor Bebek Klasik',moto({type:'cub',color:0x23497a}),2]
+];
+/* tata letak: truk di belakang, mobil 2 baris, motor di depan */
+const rows=[[0,3,-10,7.2],[3,8,-.5,5.6],[8,13,6,5.6],[13,19,11.5,3]];
+for(const [a,b,z,gap] of rows)for(let i=a;i<b;i++){const g=items[i][1];g.position.set((i-(a+b-1)/2)*gap,0,z);g.rotation.y=-Math.PI/2+.5;scene.add(g)}
+
+/* ---------- lantai: planar reflection + aspal PBR ---------- */
+const mirror=new Reflector(new THREE.CircleGeometry(60,64),{textureWidth:innerWidth*PR*.6,textureHeight:innerHeight*PR*.6,color:0x8a8f99});
+mirror.rotation.x=-Math.PI/2;mirror.position.y=-.012;mirror.userData.fx=true;scene.add(mirror);
+const floorMat=new THREE.MeshStandardMaterial({color:0x4a4e57,map:asphalt,roughnessMap:asphaltR,bumpMap:asphalt,bumpScale:1.5,roughness:.9,transparent:true,opacity:.78});
+const ground=add(scene,new THREE.CircleGeometry(60,64),floorMat);ground.rotation.x=-Math.PI/2;ground.castShadow=false;
+/* ambient occlusion kontak di bawah kendaraan */
+const aoC=document.createElement('canvas');aoC.width=aoC.height=128;{const c=aoC.getContext('2d');c.filter='blur(14px)';c.fillStyle='#000';c.fillRect(28,28,72,72)}
+const aoMat=new THREE.MeshBasicMaterial({map:new THREE.CanvasTexture(aoC),transparent:true,opacity:.7,depthWrite:false});
+for(const [,g] of items){g.updateMatrixWorld(true);const rot=g.rotation.y;g.rotation.y=0;g.updateMatrixWorld(true);
+ const b=new THREE.Box3();g.traverse(m=>{if(m.isMesh&&!m.userData.fx)b.expandByObject(m)});g.rotation.y=rot;
+ const s=b.getSize(new THREE.Vector3()),c=b.getCenter(new THREE.Vector3()).sub(g.position),p=new THREE.Mesh(new THREE.PlaneGeometry(s.x*1.35,s.z*1.5),aoMat);
+ p.rotation.x=-Math.PI/2;p.position.set(c.x,.008,c.z);p.userData.fx=true;g.add(p);g.userData.size=s;g.userData.center=c}
+
+/* ---------- lampu jalan & pohon (instancing) ---------- */
+const posts=Array.from({length:6},(_,i)=>[(i%3-1)*19,i<3?-17:17]);
+instanced(scene,new THREE.CylinderGeometry(.09,.13,7,10),plastic,posts.map(([x,z])=>({p:[x,3.5,z]})));
+instanced(scene,new THREE.SphereGeometry(.28,16,12),glow(0xffe2a8,3),posts.map(([x,z])=>({p:[x,7,z]})));
+for(const [x,z] of posts){const b=beam(7,2.8);b.position.set(x,7,z);scene.add(b)}
+const trees=Array.from({length:48},(_,i)=>{const a=i/48*Math.PI*2,R=36+hash(i,3)*14;return [Math.cos(a)*R,Math.sin(a)*R,.8+hash(i,7)*.7]});
+instanced(scene,new THREE.CylinderGeometry(.2,.3,3,8),new THREE.MeshStandardMaterial({color:0x4a3426,roughness:1,bumpMap:grain,bumpScale:3}),trees.map(([x,z,s])=>({p:[x,1.5*s,z],s:[s,s,s]})));
+const leafGeo=new THREE.IcosahedronGeometry(1,3);{const p=leafGeo.attributes.position,v=new THREE.Vector3();for(let i=0;i<p.count;i++){v.fromBufferAttribute(p,i);v.multiplyScalar(.8+.5*fbm(v.x*.3+.5,(v.y+v.z)*.3+.5,8));p.setXYZ(i,v.x,v.y,v.z)}leafGeo.computeVertexNormals()}
+const leaf=patch(new THREE.MeshStandardMaterial({color:0xffffff,roughness:.8,bumpMap:grain,bumpScale:4}),{rim:.15,sss:.6});
+instanced(scene,leafGeo,leaf,trees.flatMap(([x,z,s],i)=>[[0,4,0,1.7],[.9,3.3,.4,1.2],[-.8,3.4,-.5,1.1]].map(([a,b,c,k])=>({p:[x+a*s,b*s,z+c*s],s:[k*s,k*s,k*s],c:i%3?0x2f6b33:0x4d8a35}))));
+
+/* ---------- post: GTAO + bloom + ACES ---------- */
+const rt=new THREE.WebGLRenderTarget(innerWidth*PR,innerHeight*PR,{type:THREE.HalfFloatType,samples:4});
+const composer=new EffectComposer(renderer,rt);
+composer.addPass(new RenderPass(scene,camera));
+const gtao=new GTAOPass(scene,camera,innerWidth,innerHeight);
+gtao.updateGtaoMaterial({radius:.45,distanceFallOff:1,thickness:1,samples:12});
+/* efek transparan & cermin tidak ikut dihitung AO */
+const ov=gtao.overrideVisibility.bind(gtao),rs=gtao.restoreVisibility.bind(gtao);
+gtao.overrideVisibility=()=>{ov();scene.traverse(o=>{if(o.userData.fx){o.userData.was=o.visible;o.visible=false}})};
+gtao.restoreVisibility=()=>{rs();scene.traverse(o=>{if(o.userData.fx)o.visible=o.userData.was})};
+composer.addPass(gtao);
+const bloom=new UnrealBloomPass(new THREE.Vector2(innerWidth,innerHeight),.55,.5,1.05);composer.addPass(bloom);
+composer.addPass(new OutputPass());
+
+/* ---------- UI ---------- */
+let night=true,sel=-1;
+const goal=new THREE.Vector3(),camGoal=new THREE.Vector3();let flying=false;
+function setMode(n){night=n;const bg=n?0x0c1320:0xbcd3e8;scene.background.set(bg);scene.fog.color.set(bg);
+ sun.intensity=n?1.1:2.6;sun.color.set(n?0xa9c2ff:0xfff0d8);hemi.intensity=n?.25:.8;scene.environmentIntensity=n?.45:.85;
+ bloom.strength=n?.55:.15;volumes.forEach(v=>v.visible=n);uRim.value.set(n?0x4f7fd0:0x8aa4c0);
+ renderer.toneMappingExposure=n?1.1:.95;mode.textContent=n?'☀️ Siang':'🌙 Malam'}
+function focus(i){sel=i;const portrait=Math.max(1,1/camera.aspect);
+ if(i<0){goal.set(0,1,1);camGoal.set(2,24,36).multiplyScalar(.55+.45*portrait).add(goal)}
+ else{const g=items[i][1],s=g.userData.size,d=Math.max(s.x,s.y*1.6)*1.35*(.4+.6*portrait)+1;
+  goal.copy(g.position).y=s.y*.45;camGoal.set(.25,.3,1).normalize().multiplyScalar(d).add(goal)}
+ flying=true;nama.textContent=i<0?'Semua kendaraan':items[i][0];
+ [...list.children].forEach((b,k)=>b.classList.toggle('on',k-1===i))}
+['Semua',...items.map(i=>i[0])].forEach((n,k)=>{const b=document.createElement('button');b.textContent=n;b.onclick=()=>focus(k-1);list.appendChild(b)});
+mode.onclick=()=>setMode(!night);
+spin.onclick=()=>{controls.autoRotate=spin.classList.toggle('on')};
+controls.addEventListener('start',()=>flying=false);
+/* ekspor GLB: instancing diurai jadi mesh biasa agar terbaca di semua engine */
+glb.onclick=()=>{const root=new THREE.Group();
+ items.forEach(([n,g],i)=>{if(sel>=0&&i!==sel)return;g.updateMatrixWorld(true);const out=new THREE.Group();out.name=n.replace(/ /g,'_');
+  const inv=new THREE.Matrix4();if(sel>=0)inv.copy(g.matrixWorld).invert();
+  g.traverse(m=>{if(!m.isMesh||m.userData.fx)return;const M=new THREE.Matrix4();
+   for(let k=0;k<(m.isInstancedMesh?m.count:1);k++){const c=new THREE.Mesh(m.geometry,m.material);
+    if(m.isInstancedMesh){m.getMatrixAt(k,M);M.premultiply(m.matrixWorld)}else M.copy(m.matrixWorld);
+    M.premultiply(inv).decompose(c.position,c.quaternion,c.scale);out.add(c)}});root.add(out)});
+ glb.textContent='Menyiapkan…';
+ new GLTFExporter().parse(root,buf=>{const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([buf],{type:'model/gltf-binary'}));
+  a.download=(sel<0?'semua_kendaraan':items[sel][0].replace(/ /g,'_'))+'.glb';a.click();glb.textContent='Unduh GLB'},e=>{console.error(e);glb.textContent='Gagal ekspor'},{binary:true})};
+addEventListener('resize',()=>{camera.aspect=innerWidth/innerHeight;camera.updateProjectionMatrix();renderer.setSize(innerWidth,innerHeight);composer.setSize(innerWidth,innerHeight);focus(sel)});
+setMode(true);focus(-1);camera.position.copy(camGoal);controls.target.copy(goal);flying=false;
+const clock=new THREE.Clock();
+renderer.setAnimationLoop(()=>{const dt=Math.min(clock.getDelta(),.05);uTime.value+=dt;uSun.copy(sun.position).normalize();
+ if(flying){const k=1-Math.exp(-dt*5);camera.position.lerp(camGoal,k);controls.target.lerp(goal,k);if(camera.position.distanceTo(camGoal)<.05)flying=false}
+ controls.update();composer.render()});
+load.remove();window.__api={focus,setMode,THREE,items};
+</script>
+</body>
+</html>
